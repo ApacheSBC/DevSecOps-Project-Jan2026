@@ -28,11 +28,6 @@ jobs:
           terraform_wrapper: false
       - name: Formatting
         run: terraform fmt -check -recursive
-      - name: Refresh provider lock for supported platforms
-        run: |
-          mkdir -p reports
-          terraform providers lock -platform=linux_amd64 -platform=darwin_arm64
-          cp .terraform.lock.hcl reports/terraform-provider-lock.hcl
       - name: Initialise without backend or cloud credentials
         run: terraform init -backend=false -input=false -lockfile=readonly
       - name: Validate configuration
