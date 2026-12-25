@@ -1,37 +1,72 @@
-name: AWS Automation Project 1
+name: AWS IaC - mock-only security validation
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  deploy-and-scan:
-    name: Deploy Terraform
+  terraform:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      AWS_EC2_METADATA_DISABLED: "true"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v2
-
-      # Terraform setup
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          terraform_version: 1.0.0
-
-      # AWS credentials setup
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v2
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: eu-west-2
- 
-      # Initialize Terraform
-      - name: Initialize Terraform
-        run: terraform init
-
-      # Deploy Terraform
-      - name: Deploy Terraform
-        run: terraform apply -auto-approve
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+      - name: Formatting
+        run: terraform fmt -check -recursive
+      - name: Initialise without backend or cloud credentials
+        run: terraform init -backend=false -input=false -lockfile=readonly
+      - name: Validate configuration
+        run: terraform validate -no-color
+      - name: Verify storage controls with mocked AWS provider
+        run: |
+          set -o pipefail
+          mkdir -p reports
+          terraform test -no-color | tee reports/terraform-test.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: terraform-mock-evidence
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 30
+  iac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install checksum-pinned Trivy
+        run: bash scripts/install-trivy.sh
+      - name: Block high or critical IaC misconfigurations
+        run: |
+          mkdir -p reports
+          trivy config --severity HIGH,CRITICAL --exit-code 1 --format json --output reports/iac.json .
+      - name: Confirm insecure IaC fixture is rejected
+        if: ${{ !cancelled() }}
+        run: bash scripts/test_negative.sh trivy
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: iac-scan-evidence
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30

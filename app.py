@@ -1,139 +1,89 @@
-import sqlite3
-import hashlib
-import xml.etree.ElementTree as ET
-import pickle
-import jwt
-import urllib3
-from flask import Flask, request
+"""Loopback-only portfolio reference API; synthetic, read-only data."""
+import os
+from functools import wraps
 
-# Flask application
-app = Flask(__name__)
+from flask import Flask, jsonify, request
+from werkzeug.security import check_password_hash
 
-# 1. **Injection (SQL Injection)**
-def get_user_data(user_id):
-    connection = sqlite3.connect('example.db')
-    cursor = connection.cursor()
+USERS = {1: {"id": 1, "name": "Demo Analyst"}, 2: {"id": 2, "name": "Demo Engineer"}}
 
-    # Vulnerable to SQL Injection
-    query = "SELECT * FROM users WHERE id = ?"
-    cursor.execute(query, (user_id,))
-    return cursor.fetchall()
 
-# 2. **Broken Authentication**
-users = {"admin": "password123", "user": "userpass"}
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.from_mapping(
+        DEBUG=False,
+        MAX_CONTENT_LENGTH=4096,
+        ADMIN_HASH=os.environ.get("LAB_ADMIN_HASH", ""),
+        READER_HASH=os.environ.get("LAB_READER_HASH", ""),
+    )
+    if config:
+        app.config.update(config)
 
-def login(username, password):
-    # Insecure login mechanism (plain text password comparison)
-    if username in users and users[username] == password:
-        # Simulating a token generation without verification
-        token = jwt.encode({"user": username}, "secret", algorithm="HS256")
-        return f"Logged in, token: {token}"
-    else:
-        return "Invalid credentials"
+    def authorized(admin_only=False):
+        def decorate(view):
+            @wraps(view)
+            def wrapped(*args, **kwargs):
+                auth = request.authorization
+                if not auth or auth.type != "basic" or not auth.password:
+                    return jsonify(error="authentication required"), 401
+                hashes = {"admin": app.config["ADMIN_HASH"], "reader": app.config["READER_HASH"]}
+                stored = hashes.get(auth.username, "")
+                if not stored or not check_password_hash(stored, auth.password):
+                    app.logger.info("lab authentication denied")
+                    return jsonify(error="authentication required"), 401
+                if admin_only and auth.username != "admin":
+                    app.logger.info("lab authorization denied")
+                    return jsonify(error="forbidden"), 403
+                app.logger.info("lab authenticated access")
+                return view(*args, **kwargs)
+            return wrapped
+        return decorate
 
-# 3. **Sensitive Data Exposure**
-def store_password(password):
-    # Storing passwords using MD5, which is insecure
-    return hashlib.md5(password.encode()).hexdigest()
+    @app.after_request
+    def headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
-# 4. **XML External Entities (XXE)**
-def parse_xml(xml_string):
-    # Vulnerable to XXE attacks
-    tree = ET.fromstring(xml_string)
-    return tree.find("name").text
+    @app.get("/")
+    def index():
+        return jsonify(service="January DevSecOps reference", mode="synthetic read-only")
 
-# 5. **Broken Access Control**
-def delete_user(user_id, current_user):
-    # No authorization check: any user can delete any account
-    print(f"User {user_id} deleted by {current_user}")
+    @app.get("/greet")
+    def greet():
+        name = request.args.get("name", "")
+        if not name or len(name) > 80:
+            return jsonify(error="name must contain 1 to 80 characters"), 400
+        return jsonify(message=f"Hello, {name}!")
 
-# 6. **Security Misconfiguration**
-app.config['DEBUG'] = True  # Debug mode enabled in production (dangerous)
+    @app.get("/get_user/<int:user_id>")
+    @authorized(admin_only=True)
+    def get_user(user_id):
+        user = USERS.get(user_id)
+        if user is None:
+            return jsonify(error="not found"), 404
+        return jsonify(user)
 
-@app.route('/')
-def index():
-    return "Welcome to the vulnerable app!"
+    @app.get("/admin")
+    @authorized(admin_only=True)
+    def admin():
+        return jsonify(mode="read-only", users=len(USERS))
 
-# 7. **Cross-Site Scripting (XSS)**
-@app.route('/greet')
-def greet():
-    name = request.args.get('name')
-    # Vulnerable to XSS, input is reflected without validation or sanitization
-    return f"Hello, {name}!"
+    @app.post("/parse")
+    @authorized()
+    def parse():
+        if not request.is_json:
+            return jsonify(error="JSON required"), 415
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or set(data) != {"name"}:
+            return jsonify(error="expected one name field"), 400
+        name = data["name"]
+        if not isinstance(name, str) or not name or len(name) > 80:
+            return jsonify(error="invalid name"), 400
+        return jsonify(name=name)
 
-# 8. **Insecure Deserialization**
-def insecure_deserialize(data):
-    return pickle.loads(data)
+    return app
 
-# 9. **Using Components with Known Vulnerabilities**
-def use_vulnerable_library():
-    # Using a vulnerable version of urllib3
-    http = urllib3.PoolManager()
-    response = http.request('GET', 'http://example.com')
-    return response.data
 
-# 10. **Insufficient Logging and Monitoring**
-@app.route('/admin')
-def admin():
-    # No logging of access to sensitive areas like admin routes
-    return "Welcome to the admin area!"
-
-# Example vulnerable routes
-@app.route('/get_user/<user_id>')
-def get_user(user_id):
-    return str(get_user_data(user_id))
-
-@app.route('/login')
-def login_route():
-    username = request.args.get('username')
-    password = request.args.get('password')
-    return login(username, password)
-
-@app.route('/delete_user/<user_id>')
-def delete_user_route(user_id):
-    current_user = request.args.get('current_user')
-    delete_user(user_id, current_user)
-    return f"User {user_id} deleted by {current_user}"
-
-@app.route('/store_password/<password>')
-def store_password_route(password):
-    return store_password(password)
-
-@app.route('/parse_xml', methods=['POST'])
-def parse_xml_route():
-    xml_string = request.data
-    return parse_xml(xml_string)
-
-@app.route('/deserialize', methods=['POST'])
-def deserialize_route():
-    data = request.data
-    return insecure_deserialize(data)
-
-@app.route('/vulnerable_library')
-def vulnerable_library_route():
-    return use_vulnerable_library()
-
-# Example of vulnerable usage (do not run in production)
-if __name__ == '__main__':
-    # Example: SQL Injection Exploitation
-    get_user_data("1' OR '1'='1")
-
-    # Example: XML External Entities (XXE) Exploitation
-    xml_data = '''<?xml version="1.0"?>
-    <!DOCTYPE root [
-    <!ENTITY xxe SYSTEM "file:///etc/passwd">
-    ]>
-    <user>
-        <name>&xxe;</name>
-    </user>
-    '''
-    parse_xml(xml_data)
-
-    # Example: Insecure Deserialization Exploitation
-    payload = b'cos\nsystem\n(S"rm -rf /"\ntR.'  # Dangerous payload
-    insecure_deserialize(payload)
-
-    # Running the Flask app
-    app.run()
-
-    FAKE_API_KEY= "12345-ABCDE-67890-FGHIJ"
+app = create_app()

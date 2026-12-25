@@ -1,27 +1,102 @@
-name: SAST Scan Project 3
+name: Flask security enforcement
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   sast:
-    name: SAST Scan
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-
-      - name: Install dependencies
-        uses: actions/setup-python@v3
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          python-version: 3.x
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
-
-      - name: Run CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install pinned application and scanner
+        run: |
+          python -m pip install -r requirements.txt -r requirements-security.txt
+          python -m pip check
+      - name: Application and policy regression tests
+        run: |
+          set -o pipefail
+          mkdir -p reports
+          python -m unittest discover -s tests -v 2>&1 | tee reports/tests.txt
+      - name: Blocking Python SAST
+        run: |
+          mkdir -p reports
+          bandit -r app.py -ll -ii -f json -o reports/bandit.json
+      - name: Confirm unsafe source fixture is rejected
+        if: ${{ !cancelled() }}
+        run: bash scripts/test_negative.sh bandit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: sast-test-evidence
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
+  sca:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install pinned dependency scanner
+        run: python -m pip install pip-audit==2.10.1
+      - name: Blocking dependency advisory scan
+        run: |
+          mkdir -p reports
+          pip-audit --strict --no-deps --disable-pip -r requirements.txt -f json -o reports/pip-audit.json
+      - name: Confirm vulnerable manifest is rejected
+        if: ${{ !cancelled() }}
+        run: bash scripts/test_negative.sh pip-audit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: sca-evidence
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install checksum-pinned Trivy
+        run: bash scripts/install-trivy.sh
+      - name: Candidate secret scan with redacted evidence
+        run: |
+          mkdir -p reports
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/snapshot"
+          git archive HEAD | tar -xf - -C "$tmp/snapshot"
+          rc=0
+          trivy fs --scanners secret --exit-code 1 --format json --output "$tmp/raw.json" "$tmp/snapshot" || rc=$?
+          python scripts/redact_trivy.py "$tmp/raw.json" reports/secrets.json
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: secret-scan-evidence
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
